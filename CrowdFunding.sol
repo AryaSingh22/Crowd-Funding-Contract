@@ -42,6 +42,12 @@ contract CrowdfundingKickstart {
     bool public goalReached; // set after deadline check
     bool public finalized; // whether campaign result evaluated
 
+    // Set when the creator cancels a successful campaign: refunds are then paid
+    // pro rata from what is left, because some milestones may already be paid out.
+    bool public cancelledAfterSuccess;
+    uint256 public totalPledgedAtFinalize; // sum of all contributions when the campaign was finalized
+    uint256 public refundPool; // balance available for pro-rata refunds after a cancel
+
     // --- Contributor bookkeeping ---
     mapping(address => uint256) public contributions;
 
@@ -125,7 +131,8 @@ contract CrowdfundingKickstart {
     }
 
     // --- Pledging (before deadline) ---
-    function pledge() external payable {
+    // public (not external) so receive()/fallback() can call it
+    function pledge() public payable {
         require(block.timestamp < deadline, "Campaign ended");
         require(msg.value > 0, "Must send ETH");
 
@@ -154,6 +161,7 @@ contract CrowdfundingKickstart {
         require(block.timestamp >= deadline, "Deadline not reached");
         require(!finalized, "Already finalized");
         finalized = true;
+        totalPledgedAtFinalize = totalRaised;
 
         if (totalRaised >= goal) {
             goalReached = true;
@@ -171,11 +179,18 @@ contract CrowdfundingKickstart {
         uint256 contributed = contributions[msg.sender];
         require(contributed > 0, "No contribution");
 
+        uint256 refund = contributed;
+        if (cancelledAfterSuccess) {
+            // Part of the money may already have gone to the creator, so each
+            // backer gets their share of what is left instead of their full pledge.
+            refund = (contributed * refundPool) / totalPledgedAtFinalize;
+        }
+
         contributions[msg.sender] = 0;
-        (bool sent, ) = msg.sender.call{value: contributed}('');
+        (bool sent, ) = msg.sender.call{value: refund}('');
         require(sent, "Refund failed");
 
-        emit RefundClaimed(msg.sender, contributed);
+        emit RefundClaimed(msg.sender, refund);
     }
 
     // Creator starts voting for next unreleased milestone (only if campaign successful)
@@ -202,6 +217,7 @@ contract CrowdfundingKickstart {
     // Contributors vote (YES/NO) on active milestone. Weight = their current contribution.
     function voteOnMilestone(uint256 milestoneId, bool support) external {
         require(milestoneId < milestones.length, "Bad milestone");
+        require(goalReached, "Campaign not successful");
         Milestone storage m = milestones[milestoneId];
         require(m.votingActive, "Voting not active");
         require(block.timestamp <= m.votingDeadline, "Voting ended");
@@ -225,6 +241,9 @@ contract CrowdfundingKickstart {
         Milestone storage m = milestones[milestoneId];
         require(m.votingActive, "Voting not active");
         require(block.timestamp > m.votingDeadline, "Voting still active");
+        // A vote left open when the creator cancelled must not release funds
+        // that now belong to the refund pool.
+        require(goalReached, "Campaign cancelled");
 
         m.votingActive = false; // close voting
 
@@ -237,9 +256,10 @@ contract CrowdfundingKickstart {
             return;
         }
 
-        // Pass threshold: yesWeight * 100 >= 50 * totalRaised  => yesWeight >= totalRaised/2
-        // Use multiplication to avoid fractions
-        if (yes * 100 >= 50 * totalRaised) {
+        // Pass threshold: yesWeight >= half of everything pledged. Vote weights are
+        // contributions, which never shrink, so compare against the total pledged at
+        // finalize rather than totalRaised (which drops as milestones are paid out).
+        if (yes * 2 >= totalPledgedAtFinalize) {
             // release funds for this milestone (pull pattern for creator)
             m.released = true;
             // deduct the amount from a 'locked' pool represented implicitly by totalRaised
@@ -288,6 +308,8 @@ contract CrowdfundingKickstart {
 
         // mark as failed for the purpose of refunds and set goalReached false
         goalReached = false;
+        cancelledAfterSuccess = true;
+        refundPool = address(this).balance;
 
         // Remaining balance stays in contract; backers can claim refunds (their contributions are still tracked)
     }

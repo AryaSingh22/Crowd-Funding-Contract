@@ -138,6 +138,47 @@ describe("CrowdfundingKickstart", function () {
         expect(await crowdfunding.goalReached()).to.be.false;
     });
 
+    it("Should accept plain ETH transfers as pledges", async function () {
+        await backer1.sendTransaction({ to: crowdfunding.address, value: ethers.utils.parseEther("1") });
+        expect(await crowdfunding.contributions(backer1.address)).to.equal(ethers.utils.parseEther("1"));
+    });
+
+    it("Should pay pro-rata refunds when cancelled after a milestone was released", async function () {
+        await crowdfunding.connect(backer1).pledge({ value: ethers.utils.parseEther("3") });
+        await crowdfunding.connect(backer2).pledge({ value: ethers.utils.parseEther("2") });
+        await fastForward(70);
+        await crowdfunding.finalizeCampaign();
+
+        // Milestone 0 (2 ETH) is released, leaving 3 ETH of the 5 ETH pledged.
+        await crowdfunding.connect(creator).startMilestoneVote(0, 60);
+        await crowdfunding.connect(backer1).voteOnMilestone(0, true);
+        await fastForward(70);
+        await crowdfunding.finalizeMilestoneVote(0);
+
+        await crowdfunding.connect(creator).creatorCancelAndRefund();
+
+        // backer1 gets 3/5 of 3 ETH, backer2 gets 2/5 of 3 ETH; both can claim.
+        await expect(() => crowdfunding.connect(backer1).claimRefund())
+            .to.changeEtherBalance(backer1, ethers.utils.parseEther("1.8"));
+        await expect(() => crowdfunding.connect(backer2).claimRefund())
+            .to.changeEtherBalance(backer2, ethers.utils.parseEther("1.2"));
+        expect(await ethers.provider.getBalance(crowdfunding.address)).to.equal(0);
+    });
+
+    it("Should not release a milestone whose vote was still open when the campaign was cancelled", async function () {
+        await crowdfunding.connect(backer1).pledge({ value: ethers.utils.parseEther("3") });
+        await crowdfunding.connect(backer2).pledge({ value: ethers.utils.parseEther("2") });
+        await fastForward(70);
+        await crowdfunding.finalizeCampaign();
+
+        await crowdfunding.connect(creator).startMilestoneVote(0, 60);
+        await crowdfunding.connect(backer1).voteOnMilestone(0, true);
+        await crowdfunding.connect(creator).creatorCancelAndRefund();
+        await fastForward(70);
+
+        await expect(crowdfunding.finalizeMilestoneVote(0)).to.be.revertedWith("Campaign cancelled");
+    });
+
     it("Should prevent pledging after deadline", async function () {
         await fastForward(70);
         await expect(
